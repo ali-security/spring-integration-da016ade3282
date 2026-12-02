@@ -18,6 +18,11 @@ package org.springframework.integration.json;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.TypeVariable;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 
 import org.springframework.beans.factory.BeanClassLoaderAware;
 import org.springframework.core.ResolvableType;
@@ -54,9 +59,21 @@ import org.springframework.util.ClassUtils;
  */
 public class JsonToObjectTransformer extends AbstractTransformer implements BeanClassLoaderAware {
 
+	private static final List<String> DEFAULT_TRUSTED_PACKAGES =
+			Arrays.asList(
+					"java.util",
+					"java.lang",
+					"org.springframework.messaging.support",
+					"org.springframework.integration.support",
+					"org.springframework.integration.message",
+					"org.springframework.integration.store"
+			);
+
 	private final ResolvableType targetType;
 
 	private final JsonObjectMapper<?, ?> jsonObjectMapper;
+
+	private final Set<String> trustedPackages = new LinkedHashSet<>(DEFAULT_TRUSTED_PACKAGES);
 
 	private ClassLoader classLoader;
 
@@ -105,6 +122,29 @@ public class JsonToObjectTransformer extends AbstractTransformer implements Bean
 		}
 	}
 
+	/**
+	 * Specify the packages to trust when a target type is resolved from the request
+	 * message {@link JsonHeaders} type id headers. By default, only the Spring messaging
+	 * and integration packages (plus {@code java.lang} and {@code java.util}) are trusted,
+	 * so a type resolved from an untrusted package is rejected to prevent deserialization
+	 * of arbitrary, potentially dangerous classes supplied by an untrusted source. Add your
+	 * own application packages here to allow them, or use {@code "*"} to trust all packages
+	 * (not recommended when the type id headers may come from an untrusted source). This
+	 * restriction does not apply to a type configured explicitly via the constructor.
+	 * @param trustedPackages the trusted Java packages for deserialization.
+	 */
+	public void setTrustedPackages(String... trustedPackages) {
+		for (String trustedPackage : trustedPackages) {
+			if ("*".equals(trustedPackage)) {
+				this.trustedPackages.clear();
+				break;
+			}
+			else {
+				this.trustedPackages.add(trustedPackage);
+			}
+		}
+	}
+
 	@Override
 	public String getComponentType() {
 		return "json-to-object-transformer";
@@ -117,6 +157,9 @@ public class JsonToObjectTransformer extends AbstractTransformer implements Bean
 		ResolvableType valueType = obtainResolvableTypeFromHeadersIfAny(headers);
 
 		if (valueType != null) {
+			// The target type was resolved from the (potentially untrusted) JsonHeaders
+			// type id headers, so it must be restricted to the trusted packages.
+			assertTrustedPackages(valueType);
 			removeHeaders = true;
 		}
 		else {
@@ -142,6 +185,41 @@ public class JsonToObjectTransformer extends AbstractTransformer implements Bean
 		else {
 			return result;
 		}
+	}
+
+	private void assertTrustedPackages(ResolvableType valueType) {
+		Class<?> rawClass = valueType.getRawClass();
+		if (rawClass != null) {
+			Package typePackage = rawClass.getPackage();
+			String packageName = (typePackage != null) ? typePackage.getName() : "";
+			if (!isTrustedPackage(packageName)) {
+				throw new IllegalArgumentException("The class '" + rawClass.getName() +
+						"' is not in the trusted packages: " + this.trustedPackages + ". " +
+						"If you believe this class is safe to deserialize, add its package via " +
+						"'setTrustedPackages()', or use '*' to trust all packages " +
+						"(not recommended when the type id headers may come from an untrusted source).");
+			}
+		}
+		for (ResolvableType generic : valueType.getGenerics()) {
+			// Unresolved type variables are declared by the class itself, not supplied via headers;
+			// a self-referencing bound (e.g. 'E extends Enum<E>') would otherwise recurse endlessly.
+			if (!(generic.getType() instanceof TypeVariable)) {
+				assertTrustedPackages(generic);
+			}
+		}
+	}
+
+	private boolean isTrustedPackage(String packageName) {
+		if (this.trustedPackages.isEmpty()) {
+			return true;
+		}
+		for (String trustedPackage : this.trustedPackages) {
+			if (packageName.equals(trustedPackage) ||
+					(!packageName.equals("java.util.logging") && packageName.startsWith(trustedPackage + "."))) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	@Nullable
